@@ -1,0 +1,137 @@
+
+name: Extract and Build BakaSU APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: Source ZIP path
+        required: false
+        default: BakaSU_RC3_manager_35259_source.zip
+  push:
+    paths:
+      - "*.zip"
+      - "input/*.zip"
+      - ".github/workflows/build-bakasu.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extract source ZIP
+        id: extract
+        shell: bash
+        env:
+          ARCHIVE: ${{ inputs.archive_path }}
+        run: |
+          set -euo pipefail
+
+          ZIP="${ARCHIVE:-}"
+
+          if [[ -z "$ZIP" || ! -f "$ZIP" ]]; then
+            ZIP="$(find . -maxdepth 3 -type f -iname '*.zip' | head -n 1)"
+          fi
+
+          if [[ -z "$ZIP" || ! -f "$ZIP" ]]; then
+            echo "::error::Source ZIP not found"
+            exit 1
+          fi
+
+          echo "ZIP: $ZIP"
+
+          SRC="$RUNNER_TEMP/bakasu-source"
+          mkdir -p "$SRC"
+          unzip -q "$ZIP" -d "$SRC"
+
+          WRAPPER="$(find "$SRC" -maxdepth 6 -type f -name gradlew -print -quit)"
+
+          if [[ -z "$WRAPPER" ]]; then
+            echo "::error::gradlew not found in ZIP"
+            find "$SRC" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$WRAPPER")"
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Project root: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build BakaSU Release
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+
+          ./gradlew --version
+
+          ./gradlew --no-daemon tasks --all
+
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Collect APK
+        if: always()
+        env:
+          PROJECT_DIR: ${{ steps.extract.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          if [[ -d "${PROJECT_DIR:-}" ]]; then
+            find "$PROJECT_DIR" \
+              -type f \
+              -path '*/build/outputs/apk/*/*.apk' \
+              -exec cp '{}' output/ \;
+          fi
+
+          echo "APK results:"
+          ls -lah output/
+
+          if ! find output -name '*.apk' -print -quit | grep -q .; then
+            echo "::error::No APK was generated"
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-Manager-APK
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-Build-Reports
+          path: |
+            **/build/reports/**
+            **/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
+          
